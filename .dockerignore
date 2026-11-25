@@ -4,6 +4,8 @@
 google-credentials.json
 *credentials*.json
 *service-account*.json
+gha-key*.json
+testcnx-*.json
 
 # ── Python ───────────────────────────────────────────────────────────────────
 __pycache__/

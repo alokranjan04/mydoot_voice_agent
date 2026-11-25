@@ -137,6 +137,48 @@ def _ts():
     return datetime.now().strftime("%H:%M:%S.%f")[:-3]
 
 
+class _CallRecorder:
+    """Stereo call recording on a shared wall-clock timeline (8 kHz, 16-bit).
+
+    Left = customer (arrives in real time). Right = agent: Gemini sends audio
+    faster than real time and Vobiz plays it back-to-back, so each chunk is
+    placed where it will actually be heard. A barge-in "clear" drops agent
+    audio that was queued but never played.
+    """
+    _BPS = 8000 * 2  # bytes per second, mono 16-bit
+
+    def __init__(self):
+        self.t0 = time.time()
+        self.customer = bytearray()
+        self.agent = bytearray()
+
+    def _now_pos(self) -> int:
+        return int((time.time() - self.t0) * self._BPS) & ~1
+
+    def add_customer(self, pcm8: bytes):
+        start = max(len(self.customer), self._now_pos() - len(pcm8))
+        self.customer.extend(b"\x00" * (start - len(self.customer)))
+        self.customer.extend(pcm8)
+
+    def add_agent(self, pcm8: bytes):
+        start = max(len(self.agent), self._now_pos())
+        self.agent.extend(b"\x00" * (start - len(self.agent)))
+        self.agent.extend(pcm8)
+
+    def clear_agent(self):
+        del self.agent[self._now_pos():]
+
+    def __bool__(self):
+        return bool(self.customer or self.agent)
+
+    def stereo(self) -> bytes:
+        n = max(len(self.customer), len(self.agent))
+        left = bytes(self.customer) + b"\x00" * (n - len(self.customer))
+        right = bytes(self.agent) + b"\x00" * (n - len(self.agent))
+        return audioop.add(audioop.tostereo(left, 2, 1, 0),
+                           audioop.tostereo(right, 2, 0, 1), 2)
+
+
 async def _close_after(vobiz_ws, gemini_ws, delay: float, log_fn):
     """Close both WebSockets after `delay` seconds — ends the call gracefully."""
     await asyncio.sleep(delay)
@@ -288,6 +330,7 @@ _CAT_PATTERNS: list[tuple[str, list[str]]] = [
     ("Electrical", [
         r"\belectric", r"बिजली", r"\bwiring\b", r"वायरिंग",
         r"\bmcb\b", r"\bfuse\b", r"short.?circuit",
+        r"\bfan\b", r"फैन", r"पंखा", r"\bpankha\b",
     ]),
     ("Carpentry", [
         r"\bcarpent", r"\bdoor\b", r"\bfurniture\b",
@@ -328,6 +371,14 @@ _SUBCAT_PATTERNS: dict[str, list[tuple[str, list[str]]]] = {
         ("Tap / Faucet", [r"\btap\b", r"नल\b", r"\bfaucet\b"]),
         ("Toilet / WC",  [r"\btoilet\b", r"टॉयलेट"]),
         ("Pipe Leak",    [r"pipe.?leak", r"पाइप.?लीक"]),
+    ],
+    "Electrical": [
+        ("Fan Fitting",              [r"\bfan\b", r"फैन", r"पंखा", r"\bpankha\b"]),
+        ("Wiring",                   [r"\bwiring\b", r"वायरिंग"]),
+        ("MCB / Fuse / DB",          [r"\bmcb\b", r"\bfuse\b", r"\bdb\b"]),
+        ("Light / Tube Light Fitting", [r"\blight\b", r"\bbulb\b", r"\btube\b", r"बल्ब", r"ट्यूब"]),
+        ("Switch / Socket",          [r"\bswitch\b", r"\bsocket\b", r"प्लग"]),
+        ("Short Circuit",            [r"short.?circuit", r"शॉर्ट.?सर्किट"]),
     ],
 }
 
@@ -437,7 +488,7 @@ async def gemini_handler(request):
     lt             = LatencyTracker(caller_id)
     transcript_log = []     # ["Agent: ...", "Customer: ..."]
     call_ts        = datetime.now().strftime("%Y%m%d_%H%M%S")
-    rec_frames     = [] if RECORD_CALLS else None  # [(timestamp, pcm_bytes)]
+    rec_frames     = _CallRecorder() if RECORD_CALLS else None
 
     def log(msg):
         print(f"[{_ts()}] caller={caller_id} | {msg}", flush=True)
@@ -709,7 +760,7 @@ async def gemini_handler(request):
                                     pcm24, 2, 1, 24000, 8000, downsample_state
                                 )
                                 if rec_frames is not None:
-                                    rec_frames.append(pcm8)
+                                    rec_frames.add_agent(pcm8)
                                 mulaw = audioop.lin2ulaw(pcm8, 2)
                                 last_ai_audio_ts = time.time()
                                 if not ws.closed:
@@ -906,6 +957,8 @@ async def gemini_handler(request):
                                             {"event": "clear"}))
                                 except Exception:
                                     pass
+                                if rec_frames is not None:
+                                    rec_frames.clear_agent()
 
                         # ── Tool calls ───────────────────────────────────────
                         tool_call = data.get("toolCall")
@@ -1780,7 +1833,7 @@ async def gemini_handler(request):
                         raw_mulaw = base64.b64decode(data["media"]["payload"])
                         pcm8      = audioop.ulaw2lin(raw_mulaw, 2)
                         if rec_frames is not None:
-                            rec_frames.append(pcm8)
+                            rec_frames.add_customer(pcm8)
 
                         # ── Post-save guard: block all input after save ────
                         # Also block during tool execution to prevent
@@ -1934,18 +1987,18 @@ async def gemini_handler(request):
         cloud_metric("call_duration_s", round(elapsed, 1), caller_id=caller_id)
         cloud_metric("call_saved", 1.0 if save_executed else 0.0, caller_id=caller_id)
         log(f"🎙️  REC_DEBUG: RECORD_CALLS={RECORD_CALLS} "
-            f"rec_frames={'list len=' + str(len(rec_frames)) if rec_frames is not None else 'None'}")
+            f"rec_frames={'customer/agent secs=%.1f/%.1f' % (len(rec_frames.customer) / 16000, len(rec_frames.agent) / 16000) if rec_frames is not None else 'None'}")
         if rec_frames:
             try:
                 os.makedirs(RECORDINGS_DIR, exist_ok=True)
                 wav_path = os.path.join(RECORDINGS_DIR, f"{caller_id}_{call_ts}.wav")
                 with wave.open(wav_path, "wb") as wf:
-                    wf.setnchannels(1)
+                    wf.setnchannels(2)
                     wf.setsampwidth(2)
                     wf.setframerate(8000)
-                    wf.writeframes(b"".join(rec_frames))
+                    wf.writeframes(rec_frames.stereo())
                 _call_track["local_wav"] = f"{caller_id}_{call_ts}.wav"
-                log(f"🎙️  Recording saved → {wav_path} ({len(rec_frames)} frames, {elapsed:.0f}s)")
+                log(f"🎙️  Recording saved → {wav_path} (stereo L=customer R=agent, {elapsed:.0f}s)")
                 gcs_uri = await asyncio.to_thread(upload_recording_to_gcs, wav_path, caller_id)
                 if gcs_uri:
                     _call_track["gcs_uri"] = gcs_uri

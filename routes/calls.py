@@ -11,7 +11,7 @@ import asyncio
 import io
 import os
 from aiohttp import web
-from mydoot_functions import get_call_logs, get_call_turn_latency, get_google_creds
+from mydoot_functions import get_call_logs, get_call_turn_latency, get_google_credentials
 
 # Must match RECORDINGS_DIR in pipelines/gemini.py
 _LOCAL_RECORDINGS_DIR = os.getenv("RECORDINGS_DIR", "recordings")
@@ -283,12 +283,12 @@ function renderTable(rows) {
     if (audio) {
       audioSection = `<div class="audio-section">
           <div class="section-label">&#9654; Recording</div>
-          <audio class="audio-player" controls src="/calls/audio?uri=${encodeURIComponent(audio)}"></audio>
+          <audio class="audio-player" controls preload="none" src="/calls/audio?uri=${encodeURIComponent(audio)}"></audio>
          </div>`;
     } else if (localWav) {
       audioSection = `<div class="audio-section">
           <div class="section-label">&#9654; Recording (local)</div>
-          <audio class="audio-player" controls src="/calls/local-audio?file=${encodeURIComponent(localWav)}"></audio>
+          <audio class="audio-player" controls preload="none" src="/calls/local-audio?file=${encodeURIComponent(localWav)}"></audio>
          </div>`;
     } else {
       audioSection = `<div class="audio-section">
@@ -436,8 +436,9 @@ async def audio_proxy(request: web.Request) -> web.Response:
     except ImportError:
         return web.Response(status=503, text="google-cloud-storage not installed")
 
-    creds_data = get_google_creds()
-    if not creds_data:
+    creds, project = await asyncio.to_thread(
+        get_google_credentials, ["https://www.googleapis.com/auth/cloud-platform"])
+    if creds is None:
         return web.Response(status=503, text="No GCS credentials")
 
     # Parse gs://bucket/blob
@@ -449,12 +450,7 @@ async def audio_proxy(request: web.Request) -> web.Response:
     blob_name   = path_part[slash_idx + 1:]
 
     try:
-        from google.oauth2 import service_account as _sa
-        creds = _sa.Credentials.from_service_account_info(
-            creds_data,
-            scopes=["https://www.googleapis.com/auth/cloud-platform"],
-        )
-        client = gcs_storage.Client(credentials=creds, project=creds_data.get("project_id"))
+        client = gcs_storage.Client(credentials=creds, project=project)
         bucket = client.bucket(bucket_name)
         blob   = bucket.blob(blob_name)
 
