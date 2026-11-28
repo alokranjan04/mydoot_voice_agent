@@ -18,6 +18,7 @@ from email.mime.text import MIMEText
 from datetime import datetime, timezone, timedelta
 
 _IST = timezone(timedelta(hours=5, minutes=30))
+import google.auth
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 
@@ -145,6 +146,34 @@ def get_gmail_health():
     }
 
 
+_CREDS_CACHE: dict = {}  # scopes tuple -> (credentials, project_id); creds refresh themselves
+
+
+def get_google_credentials(scopes):
+    """Return (credentials, project_id), or (None, None) if unavailable.
+
+    Uses the service account key when one is configured; otherwise falls back
+    to the runtime identity (Cloud Run service account), for projects whose
+    org policy blocks SA key creation.
+    """
+    key = tuple(scopes)
+    if key in _CREDS_CACHE:
+        return _CREDS_CACHE[key]
+    creds_data = get_google_creds()
+    if creds_data:
+        creds = service_account.Credentials.from_service_account_info(creds_data, scopes=scopes)
+        result = (creds, creds_data.get("project_id"))
+    else:
+        try:
+            result = google.auth.default(scopes=scopes)
+            print("[AUTH]: Using Application Default Credentials.")
+        except Exception as e:
+            print(f"[AUTH ERROR]: No key and no default credentials: {e}")
+            return None, None
+    _CREDS_CACHE[key] = result
+    return result
+
+
 def _get_sheets_service(force_rebuild: bool = False):
     """Return a Google Sheets service, reusing cached instance if still fresh.
 
@@ -162,14 +191,11 @@ def _get_sheets_service(force_rebuild: bool = False):
             and (now - _SHEETS_CACHE["built_at"]) < _SHEETS_TTL_SECS):
         return _SHEETS_CACHE["service"], SPREADSHEET_ID
 
-    creds_data = get_google_creds()
-    if not creds_data:
+    creds, _ = get_google_credentials(["https://www.googleapis.com/auth/spreadsheets"])
+    if creds is None:
         print("[FEEDBACK ERROR]: Unable to initialize Google Sheets service — credentials missing or invalid.")
         return None, None
 
-    creds = service_account.Credentials.from_service_account_info(
-        creds_data, scopes=["https://www.googleapis.com/auth/spreadsheets"]
-    )
     service = build("sheets", "v4", credentials=creds)
     _SHEETS_CACHE["service"] = service
     _SHEETS_CACHE["built_at"] = now
@@ -343,17 +369,13 @@ def upload_recording_to_gcs(local_path: str, caller_id: str) -> str:
         print("[GCS] google-cloud-storage not installed — skipping upload")
         return ""
 
-    creds_data = get_google_creds()
-    if not creds_data:
+    creds, project = get_google_credentials(["https://www.googleapis.com/auth/cloud-platform"])
+    if creds is None:
         print("[GCS] No credentials — skipping upload")
         return ""
 
     try:
-        creds = service_account.Credentials.from_service_account_info(
-            creds_data,
-            scopes=["https://www.googleapis.com/auth/cloud-platform"],
-        )
-        client = gcs.Client(credentials=creds, project=creds_data.get("project_id"))
+        client = gcs.Client(credentials=creds, project=project)
         bucket = client.bucket(bucket_name)
 
         filename   = os.path.basename(local_path)

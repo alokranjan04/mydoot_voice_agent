@@ -362,6 +362,34 @@ DIAGNOSTIC_FLOWS = {
         },
     },
     # ── Electrical ───────────────────────────────────────────────────────────
+    "Fan Fitting": {
+        "issue_types": [
+            "Fan Not Starting", "Fan Slow Speed", "Regulator Issue",
+            "Fan Making Noise", "Fan Wobbling", "New Fan Installation",
+            "Other Fan Issue",
+        ],
+        "questions": [
+            "Kya fan bilkul chal hi nahi raha, ya dhire chal raha hai? (e.g. switch on karne par kuch nahi hota, ya slowly ghoomta hai)",
+            "Kya fan ka regulator kaam kar raha hai — speed badalne par koi farak padta hai?",
+            "Kya fan se koi awaaz aa rahi hai — jaise khat-khat, ghur-ghur, ya vibration?",
+        ],
+        "hints": (
+            "Fan Not Starting: check capacitor (most common — fan hums but doesn't spin or starts with a push), "
+            "switch, and wiring point. If MCB is fine and other points work → likely capacitor or winding issue. "
+            "Fan Slow Speed: weak capacitor or regulator fault — if all speeds are slow → capacitor; if only some speeds → regulator. "
+            "Regulator Issue: fan works on full speed but regulator doesn't vary speed — needs regulator replacement. "
+            "Fan Making Noise: bearing dry or worn — needs oiling or bearing replacement. "
+            "Fan Wobbling: blade imbalance, loose canopy, or down-rod issue."
+        ),
+        "severity_map": {
+            "Fan Not Starting": "High",
+            "Fan Slow Speed": "Medium",
+            "Regulator Issue": "Medium",
+            "Fan Making Noise": "Low",
+            "Fan Wobbling": "Low",
+            "New Fan Installation": "Low",
+        },
+    },
     "Wiring": {
         "issue_types": [
             "Socket / Light Point Failure", "MCB Tripping", "Short Circuit",
@@ -770,7 +798,7 @@ def get_stage_context(state: ServiceState) -> str:
         flow = DIAGNOSTIC_FLOWS.get(subcat or "", DEFAULT_DIAGNOSTIC)
         issue_opts = " / ".join(flow["issue_types"][:5])
         q1 = flow["questions"][0] if flow["questions"] else ""
-        hints = flow.get("hints", "")[:100]
+        hints = flow.get("hints", "")[:200]
         instruction = (
             f"'{what}' diagnostic: {issue_opts}. "
             f"Ask: {q1} "
